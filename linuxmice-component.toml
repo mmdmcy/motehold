@@ -6,7 +6,7 @@ summary = "Standalone application with optional LinuxMice identity integration."
 component_type = "application"
 standalone = true
 platforms = ["linux"]
-documentation = "https://docs.katteke.com/products/motehold/"
+documentation = "https://github.com/mmdmcy/motehold"
 
 [installation]
 package = "motehold"
