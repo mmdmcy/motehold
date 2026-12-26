@@ -30,7 +30,8 @@ func TestAuthPolicy(t *testing.T) {
 }
 
 // With OIDC and no password hash, only the provider signs people in: the
-// mode says oidc, the login page has no password form, and the login form
+// mode says oidc, GET /login auto-redirects to /auth/oidc/start, ?local=1
+// renders without redirecting or showing a password form, and the login form
 // and HTTP Basic credentials are refused.
 func TestOIDCWithoutALocalPassword(t *testing.T) {
 	t.Setenv("MOTEHOLD_PASSWORD_HASH", "")
@@ -43,12 +44,16 @@ func TestOIDCWithoutALocalPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.identityMode() != "oidc" || config.localLogin() || config.verifyPassword("") {
+	if config.identityMode() != "oidc" || config.localLogin() || !config.oidcOnly() || config.verifyPassword("") {
 		t.Fatal(config.identityMode())
 	}
 	a := testApp(t, true)
 	a.auth = testOIDCOnly(t)
-	page := call(a, "GET", "/login", "", "")
+	redir := call(a, "GET", "/login", "", "")
+	if redir.status != 303 || redir.header.Get("Location") != "/auth/oidc/start" {
+		t.Fatalf("OIDC-only GET /login: %d %q", redir.status, redir.header.Get("Location"))
+	}
+	page := call(a, "GET", "/login?local=1", "", "")
 	if page.status != 200 || !strings.Contains(page.body, "/auth/oidc/start") || strings.Contains(page.body, `name="password"`) {
 		t.Fatal(page.status, page.body)
 	}
@@ -62,6 +67,56 @@ func TestOIDCWithoutALocalPassword(t *testing.T) {
 	}
 	if status := a.componentStatus(httptest.NewRequest("GET", "/", nil)); !strings.Contains(string(status.body), `"identity_mode":"oidc"`) {
 		t.Fatal(string(status.body))
+	}
+}
+
+func TestOIDCAutoRedirectAvoidsLogoutAndErrorLoops(t *testing.T) {
+	a := testApp(t, true)
+	a.auth = testOIDCOnly(t)
+
+	// Logout redirects to /login?logged_out=1, which renders 200 with a manual sign-in link (no auto-login loop).
+	cookie, err := a.createSessionCookie("oidc", time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookiePair := strings.SplitN(cookie, ";", 2)[0]
+	logout := call(a, "POST", "/logout", "", "", "Cookie", cookiePair)
+	if logout.status != 303 || logout.header.Get("Location") != "/login?logged_out=1" {
+		t.Fatalf("OIDC-only logout: %d %q", logout.status, logout.header.Get("Location"))
+	}
+	afterLogout := call(a, "GET", logout.header.Get("Location"), "", "")
+	if afterLogout.status != 200 || !strings.Contains(afterLogout.body, "/auth/oidc/start") || !strings.Contains(afterLogout.body, "Sign in again") {
+		t.Fatalf("after logout: %d %q", afterLogout.status, afterLogout.body)
+	}
+
+	// OIDC callback error renders an error page directly instead of redirecting back to /auth/oidc/start.
+	cbErr := call(a, "GET", "/auth/oidc/callback?error=access_denied", "", "")
+	if cbErr.status != 401 || cbErr.header.Get("Location") != "" {
+		t.Fatalf("callback error: %d %q", cbErr.status, cbErr.header.Get("Location"))
+	}
+
+	// /login?error=... renders 200 instead of looping to /auth/oidc/start, and never reflects untrusted text.
+	loginErr := call(a, "GET", "/login?error=%3Cscript%3E", "", "")
+	if loginErr.status != 200 || loginErr.header.Get("Location") != "" || !strings.Contains(loginErr.body, "/auth/oidc/start") || strings.Contains(loginErr.body, "<script>") {
+		t.Fatalf("login error: %d %q %s", loginErr.status, loginErr.header.Get("Location"), loginErr.body)
+	}
+
+	// /login?local=1 with break-glass enabled renders the local password form without redirecting.
+	breakGlass := testApp(t, true)
+	localBreakGlass := call(breakGlass, "GET", "/login?local=1", "", "")
+	if localBreakGlass.status != 200 || !strings.Contains(localBreakGlass.body, `name="password"`) {
+		t.Fatalf("break-glass ?local=1: %d %s", localBreakGlass.status, localBreakGlass.body)
+	}
+
+	// Password-only mode (no OIDC) is unchanged: GET /login renders the password form and logout goes to /login.
+	localOnly := testApp(t, false)
+	localLogin := call(localOnly, "GET", "/login", "", "")
+	if localLogin.status != 200 || !strings.Contains(localLogin.body, `name="password"`) || strings.Contains(localLogin.body, "/auth/oidc/start") {
+		t.Fatalf("password-only GET /login: %d %s", localLogin.status, localLogin.body)
+	}
+	localLogout := call(localOnly, "POST", "/logout", "", "")
+	if localLogout.status != 303 || localLogout.header.Get("Location") != "/login" {
+		t.Fatalf("password-only logout: %d %q", localLogout.status, localLogout.header.Get("Location"))
 	}
 }
 

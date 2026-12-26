@@ -33,9 +33,21 @@ func page(title, body string) string {
 // loginBody shows the organization login when OIDC is set and the password
 // form when a local password is set.
 func loginBody(oidcEnabled, localEnabled bool, message string) string {
+	return loginPageBody(oidcEnabled, localEnabled, false, message)
+}
+
+func loginPageBody(oidcEnabled, localEnabled, loggedOut bool, message string) string {
+	notice := ""
+	if loggedOut {
+		notice = `<p>You have been logged out.</p>`
+	}
 	organization := ""
 	if oidcEnabled {
-		organization = `<a class="button" href="/auth/oidc/start">Organization login</a>`
+		label := "Organization login"
+		if loggedOut {
+			label = "Sign in again"
+		}
+		organization = `<a class="button" href="/auth/oidc/start">` + label + `</a>`
 		if localEnabled {
 			organization += `
   <p>Or use the local break-glass account:</p>`
@@ -52,6 +64,17 @@ func loginBody(oidcEnabled, localEnabled bool, message string) string {
     <input name="password" type="password" autocomplete="current-password" autofocus required>
     <button type="submit">Local login</button>
   </form>`
+	}
+	if notice != "" {
+		return `
+<main class="login">
+  <h1>Motehold</h1>
+  ` + notice + `
+  ` + organization + `
+  ` + errorHTML + `
+  ` + form + `
+</main>
+`
 	}
 	return `
 <main class="login">

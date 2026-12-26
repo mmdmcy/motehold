@@ -100,6 +100,9 @@ func (c *authConfig) identityMode() string {
 // localLogin says whether the local password signs in.
 func (c *authConfig) localLogin() bool { return c.passwordHash != nil }
 
+// oidcOnly is true when only the OIDC provider signs people in.
+func (c *authConfig) oidcOnly() bool { return c.oidc != nil && !c.localLogin() }
+
 func (c *authConfig) secureSuffix() string {
 	if c.cookieSecure {
 		return "; Secure"
@@ -176,11 +179,35 @@ func (a *app) rawGuard(r *http.Request) *response {
 	}
 }
 
+// queryFlag is true when a query parameter is present with a non-false value.
+func queryFlag(query formValues, name string) bool {
+	values, present := query[name]
+	if !present || len(values) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(values[0])) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
 func (a *app) loginPage(r *http.Request) *response {
 	if a.access(r) == accessGranted {
 		return redirect("/")
 	}
-	return html(http.StatusOK, page("Motehold Login", loginBody(a.auth.oidc != nil, a.auth.localLogin(), "")))
+	query := parseURLEncoded(r.URL.RawQuery)
+	localRequested := queryFlag(query, "local")
+	loggedOut := queryFlag(query, "logged_out")
+	hasError := queryFlag(query, "error")
+	if a.auth.oidcOnly() && !localRequested && !loggedOut && !hasError {
+		return redirect("/auth/oidc/start")
+	}
+	message := ""
+	if hasError {
+		message = "Organization login was not completed."
+	}
+	return html(http.StatusOK, page("Motehold Login", loginPageBody(a.auth.oidc != nil, a.auth.localLogin(), loggedOut, message)))
 }
 
 func (a *app) loginPost(r *http.Request) *response {
@@ -213,7 +240,11 @@ func (a *app) logoutPost(r *http.Request) *response {
 			return nil
 		})
 	}
-	return redirect("/login").cookie(fmt.Sprintf("%s=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax%s", sessionCookie, a.auth.secureSuffix()))
+	target := "/login"
+	if a.auth.oidcOnly() {
+		target = "/login?logged_out=1"
+	}
+	return redirect(target).cookie(fmt.Sprintf("%s=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax%s", sessionCookie, a.auth.secureSuffix()))
 }
 
 func (a *app) createSessionCookie(method string, now int64) (string, error) {
