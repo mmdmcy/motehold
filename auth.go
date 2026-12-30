@@ -235,10 +235,13 @@ func (a *app) loginPost(r *http.Request) *response {
 func (a *app) logoutPost(r *http.Request) *response {
 	if token, ok := cookieValue(r, sessionCookie); ok {
 		hash := a.keyedHash("session", token)
-		a.store.update(func(d *storeData) error {
+		if err := a.store.update(func(d *storeData) error {
 			d.Sessions = slices.DeleteFunc(d.Sessions, func(s session) bool { return s.TokenHash == hash })
 			return nil
-		})
+		}); err != nil {
+			logError("logout session deletion", err)
+			return a.authError(http.StatusInternalServerError, "Could not end the session.")
+		}
 	}
 	target := "/login"
 	if a.auth.oidcOnly() {

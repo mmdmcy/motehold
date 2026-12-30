@@ -670,7 +670,11 @@ func (a *app) oidcCallback(r *http.Request) *response {
 		return failed(http.StatusBadRequest, "Organization login failed browser-flow verification.")
 	}
 	pending, err := a.takePendingFlow(returnedState, flowToken, time.Now().Unix())
-	if err != nil || pending == nil {
+	if err != nil {
+		logError("OIDC pending flow lookup", err)
+		return failed(http.StatusInternalServerError, "Could not complete organization login.")
+	}
+	if pending == nil {
 		return failed(http.StatusBadRequest, "Organization login expired or failed state verification.")
 	}
 	config := a.auth.oidc

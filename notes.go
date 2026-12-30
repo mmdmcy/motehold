@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -239,13 +240,25 @@ func (a *app) noteCreate(r *http.Request) *response {
 	reader := multipart.NewReader(http.MaxBytesReader(nil, r.Body, maxBodyBytes), boundary)
 	for {
 		part, err := reader.NextRawPart()
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			break
+		}
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return text(http.StatusRequestEntityTooLarge, "request body too large")
+			}
+			return text(http.StatusBadRequest, "invalid multipart upload")
 		}
 		name, fileName := partNames(part)
 		content, err := io.ReadAll(part)
+		part.Close()
 		if err != nil {
-			break
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return text(http.StatusRequestEntityTooLarge, "request body too large")
+			}
+			return text(http.StatusBadRequest, "invalid multipart upload")
 		}
 		switch name {
 		case "channel_id":
@@ -279,6 +292,7 @@ func (a *app) noteCreate(r *http.Request) *response {
 	if (body != "" || imageData != nil || attachmentData != nil) && len(body) <= maxNoteChars {
 		if err := a.addNote(target, body, imageType, imageData, attachmentName, attachmentType, attachmentData); err != nil {
 			logError("note create", err)
+			return text(http.StatusInternalServerError, "could not save note")
 		}
 	}
 	return redirect(notesLocation(&target))
