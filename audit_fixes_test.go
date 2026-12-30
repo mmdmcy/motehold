@@ -152,6 +152,24 @@ func TestNoteCreateRejectsIncompleteAndStoreFailure(t *testing.T) {
 		t.Fatalf("incomplete note was saved: %+v", a.store.data.Notes)
 	}
 
+	// Truncated final boundary produces a wrapped io.EOF from NextRawPart;
+	// it must also be rejected with 400 rather than treated as clean EOF.
+	var cutBoundary bytes.Buffer
+	cw := multipart.NewWriter(&cutBoundary)
+	cw.WriteField("channel_id", "1")
+	cw.WriteField("body", "cut boundary note")
+	cw.WriteField("extra", "val")
+	cw.Close()
+	rawCut := strings.TrimSuffix(cutBoundary.String(), "\r\n")
+	rawCut = rawCut[:len(rawCut)-1] // "--boundary-" instead of "--boundary--"
+	cutRes := call(a, "POST", "/notes", cw.FormDataContentType(), rawCut, "Cookie", cookie)
+	if cutRes.status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for truncated final boundary, got %d %q", cutRes.status, cutRes.body)
+	}
+	if len(a.store.data.Notes) != 0 {
+		t.Fatalf("note with truncated final boundary was saved: %+v", a.store.data.Notes)
+	}
+
 	// Oversized multipart body after text field must return 413, not save partial note.
 	var oversized bytes.Buffer
 	ow := multipart.NewWriter(&oversized)

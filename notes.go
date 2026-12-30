@@ -240,7 +240,7 @@ func (a *app) noteCreate(r *http.Request) *response {
 	reader := multipart.NewReader(http.MaxBytesReader(nil, r.Body, maxBodyBytes), boundary)
 	for {
 		part, err := reader.NextRawPart()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
