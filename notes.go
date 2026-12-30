@@ -20,14 +20,20 @@ import (
 const (
 	defaultChannel            = "general"
 	maxNoteChars              = 256 * 1024
+	maxNoteBytes              = 4 * maxNoteChars
 	maxImageBytes             = 5 * 1024 * 1024
 	maxAttachmentBytes        = 512 * 1024
 	maxChannelChars           = 40
 	maxAttachmentPreviewChars = 8 * 1024
 	maxListedNotes            = 200
-	// maxBodyBytes is the router's body limit: an image, a note, an
+	// maxBodyBytes is the router's body limit: an image, a UTF-8 note, an
 	// attachment and 1 MiB for the form around them.
-	maxBodyBytes = maxImageBytes + maxNoteChars + maxAttachmentBytes + 1024*1024
+	maxBodyBytes = maxImageBytes + maxNoteBytes + maxAttachmentBytes + 1024*1024
+)
+
+var (
+	errChannelNotFound = errors.New("channel not found")
+	errLastChannel     = errors.New("cannot delete last remaining channel")
 )
 
 func allowedImageType(value string) bool {
@@ -147,15 +153,7 @@ func notesLocation(channelID *int64) string {
 	return "/notes"
 }
 
-func (a *app) notesPage(r *http.Request) *response {
-	query := parseURLEncoded(r.URL.RawQuery)
-	wanted, rejection := queryInt64(query, "channel")
-	if rejection != nil {
-		return rejection
-	}
-	if guard := a.pageGuard(r); guard != nil {
-		return guard
-	}
+func (a *app) renderNotesPage(status int, wanted *int64, state pageState) *response {
 	var body string
 	a.store.view(func(d *storeData) {
 		channels := d.Channels
@@ -169,9 +167,21 @@ func (a *app) notesPage(r *http.Request) *response {
 				break
 			}
 		}
-		body = notesPage(channels, activeID, activeName, a.listNotes(d, activeID))
+		body = notesPageWithState(channels, activeID, activeName, a.listNotes(d, activeID), state)
 	})
-	return html(http.StatusOK, body)
+	return html(status, body)
+}
+
+func (a *app) notesPage(r *http.Request) *response {
+	query := parseURLEncoded(r.URL.RawQuery)
+	wanted, rejection := queryInt64(query, "channel")
+	if rejection != nil {
+		return rejection
+	}
+	if guard := a.pageGuard(r); guard != nil {
+		return guard
+	}
+	return a.renderNotesPage(http.StatusOK, wanted, pageState{})
 }
 
 func (a *app) channelCreate(r *http.Request) *response {
@@ -187,19 +197,71 @@ func (a *app) channelCreate(r *http.Request) *response {
 		return guard
 	}
 	name := strings.TrimSpace(rawName)
-	var channelID *int64
-	if name != "" && utf8.RuneCountInString(name) <= maxChannelChars {
-		var id int64
-		if err := a.store.update(func(d *storeData) error {
-			id = ensureChannel(d, name, time.Now())
-			return nil
-		}); err == nil {
-			channelID = &id
-		} else {
-			logError("channel create", err)
-		}
+	if name == "" {
+		return a.renderNotesPage(http.StatusBadRequest, nil, pageState{
+			channelError:   "Channel name cannot be empty.",
+			channelDraft:   rawName,
+			openChannelAdd: true,
+		})
 	}
-	return redirect(notesLocation(channelID))
+	if utf8.RuneCountInString(name) > maxChannelChars {
+		return a.renderNotesPage(http.StatusBadRequest, nil, pageState{
+			channelError:   "Channel name must be " + strconv.Itoa(maxChannelChars) + " characters or fewer.",
+			channelDraft:   rawName,
+			openChannelAdd: true,
+		})
+	}
+	var id int64
+	if err := a.store.update(func(d *storeData) error {
+		id = ensureChannel(d, name, time.Now())
+		return nil
+	}); err != nil {
+		logError("channel create", err)
+		return a.renderNotesPage(http.StatusInternalServerError, nil, pageState{
+			channelError:   "Could not create channel. Please try again.",
+			channelDraft:   rawName,
+			openChannelAdd: true,
+		})
+	}
+	return redirect(notesLocation(&id))
+}
+
+func (a *app) channelDeleteConfirm(r *http.Request, params []string) *response {
+	id, rejection := pathInt64(params[0])
+	if rejection != nil {
+		return rejection
+	}
+	if guard := a.pageGuard(r); guard != nil {
+		return guard
+	}
+	var target channel
+	found := false
+	onlyChannel := false
+	messageCount := 0
+	a.store.view(func(d *storeData) {
+		onlyChannel = len(d.Channels) <= 1
+		for _, c := range d.Channels {
+			if c.ID == id {
+				target = c
+				found = true
+				break
+			}
+		}
+		if found {
+			for _, n := range d.Notes {
+				if n.ChannelID == id {
+					messageCount++
+				}
+			}
+		}
+	})
+	if !found {
+		return html(http.StatusNotFound, statusErrorPage("Channel not found", "That channel no longer exists.", "/notes", "Back to notes"))
+	}
+	if onlyChannel {
+		return html(http.StatusConflict, statusErrorPage("Cannot delete channel", "The last remaining channel cannot be deleted.", notesLocation(&id), "Back to #"+target.Name))
+	}
+	return html(http.StatusOK, channelDeleteConfirmPage(target, messageCount))
 }
 
 func (a *app) channelDelete(r *http.Request, params []string) *response {
@@ -211,15 +273,26 @@ func (a *app) channelDelete(r *http.Request, params []string) *response {
 		return guard
 	}
 	err := a.store.update(func(d *storeData) error {
-		if len(d.Channels) > 1 {
-			// ON DELETE CASCADE: the channel's notes go with it.
-			d.Channels = slices.DeleteFunc(d.Channels, func(c channel) bool { return c.ID == id })
-			d.Notes = slices.DeleteFunc(d.Notes, func(n note) bool { return n.ChannelID == id })
+		if !channelExists(d, id) {
+			return errChannelNotFound
 		}
+		if len(d.Channels) <= 1 {
+			return errLastChannel
+		}
+		// ON DELETE CASCADE: the channel's notes go with it.
+		d.Channels = slices.DeleteFunc(d.Channels, func(c channel) bool { return c.ID == id })
+		d.Notes = slices.DeleteFunc(d.Notes, func(n note) bool { return n.ChannelID == id })
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errChannelNotFound) {
+			return html(http.StatusNotFound, statusErrorPage("Channel not found", "That channel no longer exists.", "/notes", "Back to notes"))
+		}
+		if errors.Is(err, errLastChannel) {
+			return html(http.StatusConflict, statusErrorPage("Cannot delete channel", "The last remaining channel cannot be deleted.", notesLocation(&id), "Back to notes"))
+		}
 		logError("channel delete", err)
+		return html(http.StatusInternalServerError, statusErrorPage("Could not delete channel", "A storage error prevented deleting the channel. Please try again.", notesLocation(&id), "Back to notes"))
 	}
 	a.store.removeUnusedBlobs()
 	return redirect(notesLocation(nil))
@@ -234,9 +307,11 @@ func (a *app) noteCreate(r *http.Request) *response {
 		return guard
 	}
 	var channelID *int64
-	var body string
+	var badChannel bool
+	var rawBody string
 	var imageType, attachmentName, attachmentType *string
 	var imageData, attachmentData []byte
+	var validationErr string
 	reader := multipart.NewReader(http.MaxBytesReader(nil, r.Body, maxBodyBytes), boundary)
 	for {
 		part, err := reader.NextRawPart()
@@ -264,36 +339,102 @@ func (a *app) noteCreate(r *http.Request) *response {
 		case "channel_id":
 			if n, err := strconv.ParseInt(strings.TrimSpace(lossyUTF8(string(content))), 10, 64); err == nil {
 				channelID = &n
+				badChannel = false
 			} else {
 				channelID = nil
+				badChannel = true
 			}
 		case "body":
-			body = lossyUTF8(string(content))
+			rawBody = lossyUTF8(string(content))
 		case "image", "attachment":
+			hasFile := (fileName != nil && strings.TrimSpace(*fileName) != "") || len(content) > 0
+			if !hasFile {
+				continue
+			}
 			contentType := partContentType(part)
 			switch {
-			case contentType != nil && allowedImageType(*contentType) && len(content) > 0 && len(content) <= maxImageBytes:
-				imageType, imageData = contentType, content
-			case isMarkdownAttachment(fileName, contentType) && len(content) > 0 && len(content) <= maxAttachmentBytes && utf8.Valid(content):
-				stored := "attachment.md"
-				if fileName != nil && strings.TrimSpace(*fileName) != "" {
-					stored = *fileName
+			case contentType != nil && allowedImageType(*contentType):
+				switch {
+				case len(content) == 0:
+					if validationErr == "" {
+						validationErr = "Selected image is empty."
+					}
+				case len(content) > maxImageBytes:
+					if validationErr == "" {
+						validationErr = "Images must be 5 MB or smaller."
+					}
+				default:
+					imageType, imageData = contentType, content
 				}
-				kind := "text/markdown; charset=utf-8"
-				attachmentName, attachmentType, attachmentData = &stored, &kind, content
+			case isMarkdownAttachment(fileName, contentType):
+				switch {
+				case len(content) == 0:
+					if validationErr == "" {
+						validationErr = "Selected file is empty."
+					}
+				case len(content) > maxAttachmentBytes:
+					if validationErr == "" {
+						validationErr = "Markdown and text attachments must be 512 KB or smaller."
+					}
+				case !utf8.Valid(content):
+					if validationErr == "" {
+						validationErr = "Text and Markdown attachments must be valid UTF-8."
+					}
+				default:
+					stored := "attachment.md"
+					if fileName != nil && strings.TrimSpace(*fileName) != "" {
+						stored = *fileName
+					}
+					kind := "text/markdown; charset=utf-8"
+					attachmentName, attachmentType, attachmentData = &stored, &kind, content
+				}
+			default:
+				if validationErr == "" {
+					validationErr = "Unsupported file type. Attach a PNG, JPEG, GIF, or WebP image (up to 5 MB), or a UTF-8 Markdown/text file (up to 512 KB)."
+				}
 			}
 		}
 	}
-	body = strings.TrimSpace(body)
 	target := int64(1)
 	if channelID != nil {
 		target = *channelID
 	}
-	if (body != "" || imageData != nil || attachmentData != nil) && len(body) <= maxNoteChars {
-		if err := a.addNote(target, body, imageType, imageData, attachmentName, attachmentType, attachmentData); err != nil {
-			logError("note create", err)
-			return text(http.StatusInternalServerError, "could not save note")
+	if badChannel {
+		return a.renderNotesPage(http.StatusBadRequest, nil, pageState{
+			noteError:         "Choose a valid channel before sending.",
+			draftBody:         rawBody,
+			showChannelSelect: true,
+		})
+	}
+	if validationErr != "" {
+		return a.renderNotesPage(http.StatusBadRequest, &target, pageState{
+			noteError: validationErr,
+			draftBody: rawBody,
+		})
+	}
+	body := strings.TrimSpace(rawBody)
+	if utf8.RuneCountInString(body) > maxNoteChars {
+		return a.renderNotesPage(http.StatusBadRequest, &target, pageState{
+			noteError: "Message is too long (maximum " + strconv.Itoa(maxNoteChars) + " characters).",
+			draftBody: rawBody,
+		})
+	}
+	if body == "" && imageData == nil && attachmentData == nil {
+		return a.renderNotesPage(http.StatusBadRequest, &target, pageState{
+			noteError: "Write a message or attach a file before sending.",
+			draftBody: rawBody,
+		})
+	}
+	if err := a.addNote(target, body, imageType, imageData, attachmentName, attachmentType, attachmentData); err != nil {
+		if errors.Is(err, errChannelNotFound) {
+			return a.renderNotesPage(http.StatusConflict, nil, pageState{
+				noteError:         "That channel no longer exists. Choose another channel and send again.",
+				draftBody:         rawBody,
+				showChannelSelect: true,
+			})
 		}
+		logError("note create", err)
+		return text(http.StatusInternalServerError, "could not save note")
 	}
 	return redirect(notesLocation(&target))
 }
@@ -302,7 +443,7 @@ func (a *app) addNote(channelID int64, body string, imageType *string, imageData
 	exists := false
 	a.store.view(func(d *storeData) { exists = channelExists(d, channelID) })
 	if !exists {
-		return nil
+		return errChannelNotFound
 	}
 	n := note{ChannelID: channelID, Body: body, ImageType: imageType, AttachmentName: attachmentName, AttachmentType: attachmentType, CreatedAt: rfc3339(time.Now())}
 	// The blobs are written under the store's lock, so a sweep never sees
@@ -325,7 +466,7 @@ func (a *app) addNote(channelID int64, body string, imageType *string, imageData
 	}
 	return a.store.updateLocked(func(d *storeData) error {
 		if !channelExists(d, channelID) {
-			return nil
+			return errChannelNotFound
 		}
 		n.ID = d.NextNoteID
 		d.NextNoteID++

@@ -118,7 +118,7 @@ func newApp(auth *authConfig, st *store) *app {
 	rt.handle("/.well-known/linuxmice/component", handlers{"GET": get(a.componentStatus)})
 	rt.handle("/notes", handlers{"GET": get(a.notesPage), "POST": get(a.noteCreate)})
 	rt.handle("/notes/channels", handlers{"POST": get(a.channelCreate)})
-	rt.handle("/notes/channels/{id}/delete", handlers{"POST": a.channelDelete})
+	rt.handle("/notes/channels/{id}/delete", handlers{"GET": a.channelDeleteConfirm, "POST": a.channelDelete})
 	rt.handle("/notes/{id}/delete", handlers{"POST": a.noteDelete})
 	rt.handle("/notes/images/{id}", handlers{"GET": a.noteImage})
 	rt.handle("/notes/attachments/{id}", handlers{"GET": a.noteAttachment})

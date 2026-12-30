@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// The pages, byte for byte as the Rust service rendered them.
+// The pages, with accessibility, contrast, greyscale, and error-state fixes.
 
 //go:embed page.css
 var pageCSS string
@@ -20,7 +20,7 @@ func page(title, body string) string {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>` + htmlEscape(title) + `</title>
 <style>
 ` + pageCSS + `
@@ -55,13 +55,13 @@ func loginPageBody(oidcEnabled, localEnabled, loggedOut bool, message string) st
 	}
 	errorHTML := ""
 	if message != "" {
-		errorHTML = `<p class="error">` + message + `</p>`
+		errorHTML = `<p class="error" role="alert">` + message + `</p>`
 	}
 	form := ""
 	if localEnabled {
 		form = `<form action="/login" method="post">
-    <label>Local password</label>
-    <input name="password" type="password" autocomplete="current-password" autofocus required>
+    <label for="password">Local password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
     <button type="submit">Local login</button>
   </form>`
 	}
@@ -93,8 +93,47 @@ func authErrorBody(message string, localEnabled bool) string {
 		href = "/login"
 		back = "Use local break-glass login"
 	}
-	return `<main class="login"><h1>Motehold</h1><p class="error">` + message +
-		`</p><p><a href="` + href + `">` + back + `</a></p></main>`
+	return `<main class="login"><h1>Motehold</h1><p class="error" role="alert">` + message +
+		`</p><p><a class="button ghost" href="` + href + `">` + back + `</a></p></main>`
+}
+
+func statusErrorPage(heading, message, backHref, backLabel string) string {
+	return page(heading, `
+<nav><a class="brand" href="/">Motehold</a><a class="nav-link" href="/notes">Notes</a><form action="/logout" method="post"><button class="ghost" type="submit">Log out</button></form></nav>
+<main class="status-page">
+  <section class="confirm-card">
+    <h1>`+htmlEscape(heading)+`</h1>
+    <p class="error" role="alert">`+htmlEscape(message)+`</p>
+    <div class="confirm-actions">
+      <a class="button ghost" href="`+htmlEscape(backHref)+`">`+htmlEscape(backLabel)+`</a>
+    </div>
+  </section>
+</main>
+`)
+}
+
+func channelDeleteConfirmPage(ch channel, messageCount int) string {
+	id := strconv.FormatInt(ch.ID, 10)
+	name := htmlEscape(ch.Name)
+	countLabel := strconv.Itoa(messageCount) + " messages"
+	if messageCount == 1 {
+		countLabel = "1 message"
+	}
+	return page("Delete channel #"+ch.Name, `
+<nav><a class="brand" href="/">Motehold</a><a class="nav-link" href="/notes?channel=`+id+`">Notes</a><form action="/logout" method="post"><button class="ghost" type="submit">Log out</button></form></nav>
+<main class="status-page">
+  <section class="confirm-card">
+    <h1>Delete channel #`+name+`?</h1>
+    <p>This will permanently delete channel <strong>#`+name+`</strong> and <strong>`+countLabel+`</strong>, including any attachments used only in this channel. This cannot be undone.</p>
+    <div class="confirm-actions">
+      <form action="/notes/channels/`+id+`/delete" method="post">
+        <button type="submit" class="danger-button">Delete channel #`+name+`</button>
+      </form>
+      <a class="button ghost" href="/notes?channel=`+id+`">Cancel</a>
+    </div>
+  </section>
+</main>
+`)
 }
 
 // noteRow is one listed note, as the listing query returned it.
@@ -108,20 +147,36 @@ type noteRow struct {
 	attachmentPreviewTruncated bool
 }
 
+// pageState carries validation errors and preserved user drafts across form posts.
+type pageState struct {
+	noteError         string
+	draftBody         string
+	channelError      string
+	channelDraft      string
+	openChannelAdd    bool
+	showChannelSelect bool
+}
+
 func notesPage(channels []channel, activeID int64, activeName string, notes []noteRow) string {
+	return notesPageWithState(channels, activeID, activeName, notes, pageState{})
+}
+
+func notesPageWithState(channels []channel, activeID int64, activeName string, notes []noteRow, state pageState) string {
 	var rail strings.Builder
 	for _, c := range channels {
 		activeClass := ""
+		currentAttr := ""
 		if c.ID == activeID {
 			activeClass = " active"
+			currentAttr = ` aria-current="page"`
 		}
 		name := htmlEscape(c.Name)
 		id := strconv.FormatInt(c.ID, 10)
 		remove := ""
 		if len(channels) > 1 {
-			remove = `<form action="/notes/channels/` + id + `/delete" method="post"><button class="icon danger-icon" type="submit" aria-label="Delete channel ` + name + `">x</button></form>`
+			remove = `<a class="icon danger-icon channel-delete" href="/notes/channels/` + id + `/delete" aria-label="Delete channel ` + name + `" title="Delete channel ` + name + `">×</a>`
 		}
-		rail.WriteString(`<div class="channel-row` + activeClass + `"><a class="channel-link" href="/notes?channel=` + id + `"><span>#</span>` + name + `</a>` + remove + `</div>`)
+		rail.WriteString(`<div class="channel-row` + activeClass + `"><a class="channel-link" href="/notes?channel=` + id + `"` + currentAttr + `><span class="channel-hash" aria-hidden="true">#</span><span class="channel-name">` + name + `</span></a>` + remove + `</div>`)
 	}
 	activeLabel := htmlEscape(activeName)
 	var messages strings.Builder
@@ -132,27 +187,65 @@ func notesPage(channels []channel, activeID int64, activeName string, notes []no
 		messages.WriteString(noteHTML(notes[i]))
 	}
 	activeIDText := strconv.FormatInt(activeID, 10)
+	addOpen := ""
+	if state.openChannelAdd {
+		addOpen = " open"
+	}
+	channelErrorHTML := ""
+	channelInputAttrs := ""
+	if state.channelError != "" {
+		channelErrorHTML = `<p id="channel-error" class="error channel-add-error" role="alert">` + htmlEscape(state.channelError) + `</p>`
+		channelInputAttrs = ` aria-invalid="true" aria-describedby="channel-error"`
+	}
+	channelValueAttr := ""
+	if state.channelDraft != "" {
+		channelValueAttr = ` value="` + htmlEscape(state.channelDraft) + `"`
+	}
+	noteErrorHTML := ""
+	bodyAttrs := ""
+	if state.noteError != "" {
+		noteErrorHTML = `<p id="composer-error" class="error composer-error" role="alert">` + htmlEscape(state.noteError) + `</p>`
+		bodyAttrs = ` aria-invalid="true" aria-describedby="composer-error"`
+	}
+	channelField := `<input name="channel_id" type="hidden" value="` + activeIDText + `">`
+	if state.showChannelSelect && len(channels) > 0 {
+		var options strings.Builder
+		for _, c := range channels {
+			id := strconv.FormatInt(c.ID, 10)
+			selected := ""
+			if c.ID == activeID {
+				selected = " selected"
+			}
+			options.WriteString(`<option value="` + id + `"` + selected + `>#` + htmlEscape(c.Name) + `</option>`)
+		}
+		channelField = `<div class="composer-channel"><label for="channel-select">Channel</label><select id="channel-select" name="channel_id">` + options.String() + `</select></div>`
+	}
 	return page("Notes", `
-<nav><a href="/">Motehold</a><strong>Notes</strong><form action="/logout" method="post"><button class="ghost" type="submit">Log out</button></form></nav>
+<nav><a class="brand" href="/">Motehold</a><strong>Notes</strong><form action="/logout" method="post"><button class="ghost" type="submit">Log out</button></form></nav>
 <main class="chat-shell">
   <aside class="channel-rail" aria-label="Channels">
     <div class="rail-title">Channels</div>
     <div class="channel-list">`+rail.String()+`</div>
-    <details class="channel-add">
+    <details class="channel-add"`+addOpen+`>
       <summary>Add channel</summary>
       <form action="/notes/channels" method="post" class="channel-form">
-        <input name="name" maxlength="`+strconv.Itoa(maxChannelChars)+`" placeholder="Channel name" required>
-        <button type="submit">Add</button>
+        <label for="channel-name">Channel name</label>
+        <input id="channel-name" name="name" maxlength="`+strconv.Itoa(maxChannelChars)+`" placeholder="Channel name"`+channelValueAttr+channelInputAttrs+` required>
+        `+channelErrorHTML+`
+        <button type="submit">Create channel</button>
       </form>
     </details>
   </aside>
   <section class="chat-pane">
-    <header class="chat-head"><strong># `+activeLabel+`</strong><span>`+strconv.Itoa(len(notes))+` messages</span></header>
+    <header class="chat-head"><h1># `+activeLabel+`</h1><span>`+strconv.Itoa(len(notes))+` messages</span></header>
     <div class="message-list">`+messages.String()+`</div>
+    <p id="copy-status" class="sr-only" role="status" aria-live="polite"></p>
     <form action="/notes" method="post" enctype="multipart/form-data" class="composer">
-      <input name="channel_id" type="hidden" value="`+activeIDText+`">
-      <textarea name="body" maxlength="`+strconv.Itoa(maxNoteChars)+`" placeholder="Message #`+activeLabel+`"></textarea>
-      <label class="file-pill"><input name="attachment" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.md,.markdown,text/markdown,text/plain"><span>Attach file</span></label>
+      `+channelField+`
+      `+noteErrorHTML+`
+      <label for="message-body" class="sr-only">Message for #`+activeLabel+`</label>
+      <textarea id="message-body" name="body" maxlength="`+strconv.Itoa(maxNoteChars)+`" placeholder="Message #`+activeLabel+`"`+bodyAttrs+`>`+htmlEscape(state.draftBody)+`</textarea>
+      <label class="file-pill"><input name="attachment" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.md,.markdown,text/markdown,text/plain" aria-label="Attach file (images up to 5 MB, Markdown or text up to 512 KB)"><span>Attach file</span></label>
       <button type="submit">Send</button>
     </form>
   </section>
@@ -175,13 +268,53 @@ if (attachmentInput && attachmentLabel) {
     attachmentLabel.textContent = file ? file.name : defaultLabel;
   });
 }
+const copyStatus = document.getElementById("copy-status");
+function announceCopy(msg) {
+  if (copyStatus) copyStatus.textContent = msg;
+}
+function showManualCopy(message, text) {
+  const body = message?.querySelector(".message-body");
+  if (!body) return;
+  let box = body.querySelector(".manual-copy");
+  if (box) box.remove();
+  box = document.createElement("div");
+  box.className = "manual-copy";
+  const area = document.createElement("textarea");
+  area.readOnly = true;
+  area.value = text;
+  area.setAttribute("aria-label", "Selectable message text");
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "ghost copy-button";
+  close.textContent = "Close";
+  close.addEventListener("click", () => box.remove());
+  box.appendChild(area);
+  box.appendChild(close);
+  body.appendChild(box);
+  area.focus();
+  area.select();
+}
+function copyWithFallback(text) {
+  const fallback = document.createElement("textarea");
+  fallback.value = text;
+  fallback.setAttribute("readonly", "");
+  fallback.style.position = "fixed";
+  fallback.style.opacity = "0";
+  document.body.appendChild(fallback);
+  fallback.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) {}
+  fallback.remove();
+  return ok;
+}
 document.querySelectorAll("[data-copy-note]").forEach((button) => {
   button.addEventListener("click", async () => {
     const originalLabel = button.textContent;
     let copied = false;
+    let text = "";
+    const message = button.closest(".message");
     button.disabled = true;
     try {
-      const message = button.closest(".message");
       const body = message?.querySelector(".message-text")?.textContent || "";
       const attachmentUrl = button.getAttribute("data-copy-attachment") || "";
       let attachment = "";
@@ -190,27 +323,30 @@ document.querySelectorAll("[data-copy-note]").forEach((button) => {
         if (!response.ok) throw new Error("attachment fetch failed");
         attachment = await response.text();
       }
-      const text = [body, attachment].filter((value) => value.length > 0).join("\n\n");
+      text = [body, attachment].filter((value) => value.length > 0).join("\n\n");
       if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text);
-        copied = true;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch (_) {
+          copied = copyWithFallback(text);
+        }
       } else {
-        const fallback = document.createElement("textarea");
-        fallback.value = text;
-        fallback.setAttribute("readonly", "");
-        fallback.style.position = "fixed";
-        fallback.style.opacity = "0";
-        document.body.appendChild(fallback);
-        fallback.select();
-        try { copied = document.execCommand("copy"); } catch (_) {}
-        fallback.remove();
+        copied = copyWithFallback(text);
       }
     } catch (_) {}
-    button.textContent = copied ? "Copied" : "Copy failed";
+    if (copied) {
+      button.textContent = "Copied";
+      announceCopy("Copied message to clipboard.");
+    } else {
+      button.textContent = "Copy failed";
+      announceCopy("Copy failed. Text is ready to copy manually.");
+      if (text) showManualCopy(message, text);
+    }
     window.setTimeout(() => {
       button.textContent = originalLabel;
       button.disabled = false;
-    }, 1400);
+    }, 2000);
   });
 });
 </script>
@@ -225,7 +361,7 @@ func noteHTML(n noteRow) string {
 	}
 	image := ""
 	if n.hasImage {
-		image = `<img class="message-image" src="/notes/images/` + id + `" alt="">`
+		image = `<img class="message-image" src="/notes/images/` + id + `" alt="Image attached in #` + htmlEscape(n.channel) + `">`
 	}
 	attachment := ""
 	if n.hasAttachment {
@@ -256,9 +392,9 @@ func noteHTML(n noteRow) string {
 		copyButton = `<button type="button" class="ghost copy-button" data-copy-note` + attribute + `>Copy</button>`
 	}
 	return `<article class="message">
-  <div class="message-avatar">#</div>
+  <div class="message-avatar" aria-hidden="true">#</div>
   <div class="message-body">
-    <div class="message-meta"><strong>` + htmlEscape(n.channel) + `</strong><div class="message-actions">` + copyButton + `<form action="/notes/` + id + `/delete" method="post"><button class="icon danger-icon" type="submit" aria-label="Delete message">x</button></form></div></div>
+    <div class="message-meta"><strong>` + htmlEscape(n.channel) + `</strong><div class="message-actions">` + copyButton + `<form action="/notes/` + id + `/delete" method="post"><button class="icon danger-icon" type="submit" aria-label="Delete message" title="Delete message">×</button></form></div></div>
     ` + body + image + attachment + `
   </div>
 </article>`
